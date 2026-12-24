@@ -11,11 +11,14 @@ use pocketmine\network\mcpe\convert\BlockTranslator;
 use pocketmine\network\mcpe\convert\TypeConverter;
 use pocketmine\utils\AssumptionFailedError;
 use pocketmine\utils\SingletonTrait;
+use pocketmine\utils\Utils;
 use ReflectionProperty;
 use RuntimeException;
+use function array_key_first;
 use function array_keys;
 use function count;
 use function hash;
+use function method_exists;
 use function strcmp;
 use function usort;
 
@@ -76,6 +79,38 @@ final class BlockPalette {
 	 * Sorts the palette's block states in the correct order, also adding the provided state to the array.
 	 */
 	private function sortWith(BlockStateDictionaryEntry $newState): void {
+		$dictionary = $this->translator->getBlockStateDictionary();
+		if(method_exists($dictionary, "useBlockNetworkIdsHashes") && $dictionary->useBlockNetworkIdsHashes()) {
+			// PMMP 5.52+ with network.block-network-ids-are-hashes: network runtime IDs are FNV-1a hashes of the
+			// block state instead of sequential palette offsets. Renumbering the palette sequentially here makes
+			// every block in a chunk resolve to an ID the client doesn't know (the whole terrain renders as air),
+			// so the dictionary has to stay keyed by hash.
+			//
+			// The dictionary must be modified **in place**: ItemTranslator and other users hold a reference to this
+			// very instance, and replacing the object would leave them with a palette that doesn't know the custom
+			// states (PMMP then dies on join with "Unmapped blockstate returned by blockstate serializer").
+			// The lookup tables are rebuilt the same way BlockStateDictionary::__construct() builds them.
+			$states = $dictionary->getStates();
+			$states[$newState->getNetworkIdHash()] = $newState;
+
+			$table = [];
+			foreach($states as $stateId => $state){
+				$table[$state->getStateName()][$state->getRawStateProperties()] = $stateId;
+			}
+			$stateDataToStateIdLookup = [];
+			foreach(Utils::stringifyKeys($table) as $name => $stateIds){
+				$stateDataToStateIdLookup[$name] = count($stateIds) === 1 ?
+					$stateIds[array_key_first($stateIds)] :
+					$stateIds;
+			}
+
+			$this->states = $states;
+			$this->bedrockKnownStates->setValue($dictionary, $states);
+			$this->stateDataToStateIdLookup->setValue($dictionary, $stateDataToStateIdLookup);
+			$this->idMetaToStateIdLookupCache->setValue($dictionary, null);
+			return;
+		}
+
 		// To sort the block palette we first have to split the palette up in to groups of states. We only want to sort
 		// using the name of the block, and keeping the order of the existing states.
 		$states = [];
